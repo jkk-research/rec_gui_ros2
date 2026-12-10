@@ -28,6 +28,23 @@ TERMINALS = (
 _last_choice: Dict[str, str] = {}
 
 
+def endpoint_name() -> str:
+    """Name of the selected Kleinkram endpoint, if there is one."""
+    try:
+        from kleinkram.config import get_config
+
+        return get_config().endpoint.name
+    except Exception:
+        return "Kleinkram"
+
+
+def check_login() -> int:
+    """Number of Kleinkram projects visible, raises if not logged in or unreachable."""
+    import kleinkram
+
+    return len(kleinkram.list_projects())
+
+
 class KleinkramUploadDialog:
     """Pick a Kleinkram project and mission, then run klein upload."""
 

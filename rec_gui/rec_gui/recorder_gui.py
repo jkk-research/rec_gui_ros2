@@ -4,6 +4,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 import tkinter as tk
 from tkinter import messagebox, filedialog
 from datetime import datetime
@@ -12,9 +13,10 @@ from enum import Enum
 from pathlib import Path
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
 
 from .config import RecorderConfig, STORAGE_PRESETS
-from .upload_dialog import KleinkramUploadDialog
+from .upload_dialog import KleinkramUploadDialog, check_login, endpoint_name
 
 # ── Color Palette (light, dark) ────────────────────────────────────────────
 BG_INSET = ("#F9F9FA", "#1D1E1E")
@@ -34,7 +36,8 @@ STOP_RED_HOVER = "#A93226"
 STOP_OFF = ("gray70", "#4A4D50")
 
 FONT_MONO = "DejaVu Sans Mono"
-TOPIC_COLUMN_WIDTH = 260
+TOPIC_COLUMN_CHOICES = (1, 2, 3)
+DEFAULT_TOPIC_COLUMNS = 2
 NO_TOPICS_PLACEHOLDER = "<no topics selected>"
 NO_OPTION = "-"
 BYTES_PER_MB = 1024 * 1024
@@ -74,7 +77,8 @@ class RecorderGUI:
         self.selected_topics: set = set()
         self.topic_boxes: Dict[str, ctk.CTkCheckBox] = {}
         self.topic_vars: Dict[str, tk.BooleanVar] = {}
-        self.topic_columns = 0
+        self.topic_columns = DEFAULT_TOPIC_COLUMNS
+        self.column_buttons: Dict[int, ctk.CTkButton] = {}
         self.active_command: Optional[str] = None
         self.last_output: Optional[Path] = None
 
@@ -90,6 +94,7 @@ class RecorderGUI:
         self._setup_callbacks()
         self._on_profile_changed()
         self._refresh_topics()
+        self._check_kleinkram_login()
         self._start_gui_updates()
 
     def _set_window_icon(self):
@@ -243,6 +248,13 @@ class RecorderGUI:
                 sidebar, tool, lambda t=tool: self._on_tool_selected(t),
                 height=34
             ).grid(row=row, column=0, sticky="ew", padx=20, pady=7)
+
+        # Kleinkram login state, click to check again
+        self.lbl_kleinkram = ctk.CTkLabel(
+            sidebar, text="", font=self.font_small, anchor="w", cursor="hand2"
+        )
+        self.lbl_kleinkram.grid(row=9, column=0, sticky="new", padx=22, pady=(0, 7))
+        self.lbl_kleinkram.bind("<Button-1>", self._check_kleinkram_login)
 
         ctk.CTkLabel(
             sidebar, text="Appearance mode:", font=self.font_normal
@@ -435,7 +447,24 @@ class RecorderGUI:
             font=ctk.CTkFont(size=13),
             text_color=TEXT_SECONDARY
         )
-        self.lbl_selected.grid(row=0, column=1, sticky="e", padx=20, pady=(16, 6))
+        self.lbl_selected.grid(row=0, column=1, sticky="e", padx=(20, 10), pady=(16, 6))
+
+        # Column count buttons: 1, 2 or 3 topic columns
+        columns_box = ctk.CTkFrame(card, fg_color="transparent")
+        columns_box.grid(row=0, column=2, sticky="e", padx=(0, 20), pady=(16, 6))
+        for columns in TOPIC_COLUMN_CHOICES:
+            button = ctk.CTkButton(
+                columns_box,
+                text="",
+                width=32,
+                height=26,
+                border_width=2,
+                border_color=BORDER_COLOR,
+                command=lambda c=columns: self._set_topic_columns(c)
+            )
+            button.pack(side="left", padx=(4 if columns > 1 else 0, 0))
+            self.column_buttons[columns] = button
+        self._update_column_buttons()
 
         # Search box
         self.search_entry = ctk.CTkEntry(
@@ -444,13 +473,13 @@ class RecorderGUI:
             font=self.font_normal,
             height=32
         )
-        self.search_entry.grid(row=1, column=0, columnspan=2, sticky="ew", padx=20, pady=6)
+        self.search_entry.grid(row=1, column=0, columnspan=3, sticky="ew", padx=20, pady=6)
 
         # Topic checkboxes in a scrollable grid
         self.topics_frame = ctk.CTkScrollableFrame(
             card, fg_color=BG_INSET, corner_radius=6, height=120
         )
-        self.topics_frame.grid(row=2, column=0, columnspan=2, sticky="nsew", padx=20, pady=6)
+        self.topics_frame.grid(row=2, column=0, columnspan=3, sticky="nsew", padx=20, pady=6)
 
         self.lbl_no_topics = ctk.CTkLabel(
             self.topics_frame,
@@ -461,7 +490,7 @@ class RecorderGUI:
 
         # Buttons below list
         btn_frame = ctk.CTkFrame(card, fg_color="transparent")
-        btn_frame.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(6, 16))
+        btn_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=20, pady=(6, 16))
 
         self._filled_button(
             btn_frame, "Select all", self._select_all, width=90, height=30
@@ -518,9 +547,6 @@ class RecorderGUI:
         self.search_entry.bind("<KeyRelease>", self._on_search)
         self.entry_output.bind("<Return>", self._on_output_edited)
         self.entry_output.bind("<FocusOut>", self._on_output_edited)
-        # add="+" keeps CTkScrollableFrame's own <Configure> binding, which
-        # updates the scroll region (it also handles the X11 mouse wheel)
-        self.topics_frame.bind("<Configure>", self._on_topics_resized, add="+")
 
     def _start_gui_updates(self):
         """Start periodic GUI updates."""
@@ -584,22 +610,45 @@ class RecorderGUI:
         else:
             self.lbl_no_topics.grid(row=0, column=0, columnspan=columns, padx=10, pady=20)
 
-    def _on_topics_resized(self, event=None):
-        """Fit as many topic columns as the list is wide."""
-        # A column has to hold the longest topic name next to its checkbox
-        longest = max(self.topic_boxes, key=len, default="")
-        column_width = max(TOPIC_COLUMN_WIDTH, self.font_topic.measure(longest) + 60)
-        scaling = ctk.ScalingTracker.get_widget_scaling(self.topics_frame)
-        columns = max(1, int(self.topics_frame.winfo_width() / (column_width * scaling)))
-        if columns == self.topic_columns:
-            return
+    @staticmethod
+    def _column_icon(columns: int, color: str) -> Image.Image:
+        """Draw an icon of side by side columns (2x size for sharp scaling)."""
+        width, height, gap = 36, 28, 4
+        image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        bar = (width - gap * (columns - 1)) / columns
+        for i in range(columns):
+            x0 = round(i * (bar + gap))
+            x1 = round(i * (bar + gap) + bar) - 1
+            draw.rounded_rectangle((x0, 0, x1, height - 1), radius=3, fill=color)
+        return image
 
-        for column in range(max(columns, self.topic_columns)):
+    def _update_column_buttons(self):
+        """Highlight the button of the current topic column count."""
+        for columns, button in self.column_buttons.items():
+            active = columns == self.topic_columns
+            if active:
+                image = self._column_icon(columns, "#FFFFFF")
+                light, dark = image, image
+            else:
+                light = self._column_icon(columns, "#4D4D4D")
+                dark = self._column_icon(columns, "#B0B0B0")
+            button.configure(
+                image=ctk.CTkImage(light_image=light, dark_image=dark, size=(18, 14)),
+                fg_color=ACCENT_BLUE if active else "transparent",
+                hover_color=ACCENT_BLUE_HOVER if active else HOVER_OUTLINE,
+                border_color=ACCENT_BLUE if active else BORDER_COLOR
+            )
+
+    def _set_topic_columns(self, columns: int):
+        """Show the topics in the given number of columns."""
+        for column in range(max(TOPIC_COLUMN_CHOICES)):
+            used = column < columns
             self.topics_frame.grid_columnconfigure(
-                column, weight=1 if column < columns else 0,
-                uniform="topics" if column < columns else ""
+                column, weight=1 if used else 0, uniform="topics" if used else ""
             )
         self.topic_columns = columns
+        self._update_column_buttons()
         self._on_search()
 
     def _rebuild_topics(self):
@@ -642,8 +691,7 @@ class RecorderGUI:
                 hover_color=ACCENT_RED_HOVER if missing else ACCENT_BLUE_HOVER
             )
 
-        self._on_topics_resized()
-        self._on_search()
+        self._set_topic_columns(self.topic_columns)
         self._on_selection_changed()
 
     def _on_topic_toggled(self, topic: str):
@@ -850,6 +898,22 @@ class RecorderGUI:
                 KleinkramUploadDialog(self.root, mcap_file, self.font_mono)
         except Exception as e:
             messagebox.showerror("Error", f"Failed to run tool: {e}")
+
+    def _check_kleinkram_login(self, event=None):
+        """Check in the background whether klein can list the projects."""
+        name = endpoint_name()
+        self.lbl_kleinkram.configure(text=f"● {name}: checking…", text_color=TEXT_SECONDARY)
+
+        def check():
+            try:
+                count = check_login()
+                text, color = f"● {name}: logged in ({count} projects)", ACCENT_GREEN
+            except Exception as e:
+                print(f"Kleinkram login check failed: {e}")
+                text, color = f"● {name}: not logged in", ACCENT_RED
+            self.root.after(0, lambda: self.lbl_kleinkram.configure(text=text, text_color=color))
+
+        threading.Thread(target=check, daemon=True).start()
 
     def _show_command_output(self, command: List[str]):
         """Run a command and show what it printed in a window."""
